@@ -16,6 +16,7 @@ import torch
 from frea.util.run_util import load_config
 from frea.util.torch_util import set_seed, set_torch_variable
 from frea.carla_runner import CarlaRunner
+from frea.util.cbv_audit import configure, code_metadata
 
 
 if __name__ == '__main__':
@@ -25,6 +26,8 @@ if __name__ == '__main__':
     parser.add_argument('--ROOT_DIR', type=str, default=osp.abspath(osp.dirname(osp.dirname(osp.realpath(__file__)))))
 
     parser.add_argument('--CBV_selection', '-CBV', type=str, default='rule-based', choices=['rule-based', 'attention-based'])
+    parser.add_argument('--cbv_audit_enabled', action='store_true', default=False)
+    parser.add_argument('--cbv_audit_max_buffer', type=int, default=100000)
     parser.add_argument('--auto_ego', action='store_true')
     parser.add_argument('--viz_route', '-vr', action='store_true')
     parser.add_argument('--mode', '-m', type=str, default='eval', choices=['train_agent', 'train_scenario', 'eval', 'collect_feasibility_data'])
@@ -85,14 +88,23 @@ if __name__ == '__main__':
             scenario_config.update(args_dict)
 
             runner = CarlaRunner(agent_config, scenario_config, feasibility_config)  # create the main runner
+            audit = configure(args.cbv_audit_enabled, max_buffer=args.cbv_audit_max_buffer,
+                              metadata=dict(code_metadata(), seed=args.seed, mode=args.mode,
+                                            agent_cfg=agent_cfg, scenario_cfg=scenario_cfg)
+                              ) if args.cbv_audit_enabled else configure(False)
 
             # start running
+            run_completed = False
             try:
                 runner.run()
+                run_completed = True
             except:
                 runner.close()
                 traceback.print_exc()
                 err_list.append([agent_cfg, scenario_cfg, traceback.format_exc()])
+            finally:
+                if audit:
+                    audit.close(execution_completed=run_completed)
 
     for err in err_list:
         print(err[0], err[1], 'failed!')

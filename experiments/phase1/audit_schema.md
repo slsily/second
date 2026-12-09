@@ -1,4 +1,104 @@
-# Phase 1 审计数据契约（S1 草案）
+# Phase 1 审计数据契约（S2 实现与 S1 历史草案）
+
+## Phase A 外层实验契约（2026-12-09）
+
+审计JSONL本身沿用phase1-cbv/1；Logger可接收Supervisor传入的run_id，原默认关闭/自动UUID接口兼容。实验契约phase-a/1与Logger分开，文件结构及验收见 [Phase A报告](../../reports/phase_a_infrastructure_validation.md)。
+
+| 文件/消息 | 字段与类型 | 时机和来源/空值 |
+|---|---|---|
+| manifest.json | run_id:string、profile:string、state:'running'、started_at_unix:number、code:{commit,worktree_status}、plan:object、inputs:{绝对路径:SHA256}、model_identifiers:object、command:array[string] | 父进程独占目录后、启动前；必要身份不允许null。没有健康/完成语义；running不在事后改写 |
+| stdout终态消息 | kind:'terminal'、run_id:string、execution_completed:bool、episodes:int、steps:int、audit_enabled:bool、audit:object/null、errors:array、code/selection/input_identity/loaded_models/runtime:object | 子进程评价及清理、Logger.close及最终内存检查后；仅关闭审计时audit=null。未获得终态则不完整 |
+| rss.jsonl | elapsed_seconds:number、phase:string、parent_rss_bytes:int/null、child_rss_bytes:int/null、child_rss_at_emit_bytes:int/null | 父进程约每秒和收到阶段消息时；emit字段来自子进程阶段采样，periodic无该字段；进程已退出/OS读取失败为null，不伪造为0 |
+| supervisor_result.json | run_id:string、returncode:int、terminal:object/null、errors:array[string]、elapsed_seconds:number | 子进程真正退出、管道排空和父文件关闭后；缺失/重复终态无效。错误样本最多32条，任何一条即拒绝 |
+| run_complete.json | schema_version:string、run_id:string、profile:string、audit_validated:true、execution_completed:true、manifest_sha256:string、artifacts:{相对路径:SHA256} | 仅父进程严格验收后，fsync pending文件，再原子hard-link不覆盖发布；发布失败无成功。pending文件永远不是成功标记 |
+| execution_complete.json | 同上但audit_validated:false | 仅审计关闭的执行成功；不能代替run_complete进入CBV审计统计 |
+| rejection.json | run_id:string、reason:string | 拒绝原因最佳努力落盘；本文件缺失也不改变“无成功标记即拒绝” |
+
+严格验收要求终态退出0、明确完成1回合、1..max_steps、四元组/源码/配置身份相符、RSS边界齐全、最终内存/磁盘Logger健康closed且error/drop/buffer均0、无INVALID、JSONL序号/footer/尾换行完整、必要文件哈希匹配。CLI汇总默认使用此验收。保留的summarize(jsonl)兼容函数/--audit-file-only仅诊断，experiment_accepted始终false；旧complete字段仅表示JSONL文件完整。
+
+offline-test是离线故障注入证据，不属于CARLA实验；即使其测试性run_complete存在，正式汇总也拒绝。运行缓存位于runtime/，不视为科学数据，不计算其哈希；所有评价输出、stdout/stderr、RSS、manifest/result、audit文件在子进程退出且关闭后计算哈希。
+
+## S2.6 修订（2026-12-08）
+
+本节优先于下方S2历史描述。保持 `phase1-cbv/1` 公共字段兼容；新增事件/扩展字段按运行代码版本解释。
+
+- env_step：`CarlaEnv.step_before_tick` 显式把当前time_step传至manager的可选 `audit_env_step`。manager直接调用而未提供该值时记录null，不复用历史值。after_tick与清理从当前env对象刷新；reset开始的env_step/frame/sim_time全部置null，直到原代码将time_step置0并进入选择。没有新增tick或Actor状态读取。
+- candidate_call_id：改为run级单调序号生成的opaque字符串，避免Episode缓存清理后ID重用；selection_id仍包含episode身份。
+- 单车销毁增加 `request_kind='single'`、`destroy_request_id: string`，请求与返回共用ID。原JSONL字段不删除。
+- 批量事件 `destroy_batch_requested`：一条实际apply_batch_sync调用对应一条记录，不拆成N个独立单车请求。扩展字段：`request_kind='batch'`、`destroy_request_id: string`、`actor_ids: array[int]`、`actor_count: int`、`actor_contexts: array[object]`、`command_source: string`。Actor ID来自原构造batch的字典键，数量等于原命令列表长度；原is_alive条件不增加额外读取。
+- `destroy_batch_returned` 关联同一request_id，destroy_result来自原调用返回，字段仍为响应actor_id/error列表或null。`destroy_batch_exception` 仅记录原RuntimeError异常路径；其他原异常照常传播，返回信息不可得时不伪造。空batch若原API确实被调用也记录0个Actor；无client没有请求事件。
+- 单车请求后原pool移除完成才退休其审计归属缓存。正常回合和最终全局清理完成后发 `episode_end`（包含各episode/slot上下文快照），释放所有回合映射/集合并flush。不是声称销毁已在CARLA生效。
+
+### 关闭后的持久化失效
+
+正常close幂等；flush可重复调用。close后emit或其他观察方法调用会计入dropped_events、标记healthy=False并报警，不再构造新的Episode上下文。首先创建当前run专属的不可自动撤销 `INVALID` 标记，flush/fsync；并更新不健康status。若标记创建失败，尝试更新并同步status；两者失败则尝试追加JSONL失效尾部并同步。不得自动删除INVALID或覆盖原事件来恢复健康。
+
+validate_log在要求status存在后检查INVALID；标记存在即拒绝，内容为空/旧status仍健康也不通过。summarize继承这一拒绝行为。后续close不能把失败重新变为成功。事件/批量ID只标识请求，不构成车辆销毁证明。
+
+status新增 `invalidation_persisted: bool`、`invalidation_errors: array[string]`（最多8条）、`invalidation_error_count: int`。这些字段不是额外的仿真控制条件。若所有持久化写入通道同时不可用，无法保证改变旧磁盘文件；此时stderr发出 `CBV_AUDIT_INVALIDATION_NOT_PERSISTED`，内存healthy=False且invalidation_persisted=False。外层验收必须据此拒绝运行；当前文件汇总器没有读取外层stderr的能力，不能宣称这种极端情况下仅凭旧文件也可识别。无断电一致性保证。
+
+回归结果与内存分类见 [S2.6报告](../../reports/s26_audit_correctness_validation.md)。
+
+## S2 实际实现：phase1-cbv/1
+
+本节为当前实现契约；下方 `0.1-draft` 与 S1 运行记录保留为历史，不代表当前所有字段已实现。
+
+默认 CLI `--cbv_audit_enabled` 为 store_true/default=False；未传时不创建实例、ID、审计文件或目录。只有显式开启才建立进程级单会话。每组 CLI agent/scenario 配置创建一个 run，每个 env reset 产生 episode。当前仅支持既有单进程顺序环境循环，不宣称线程/多进程安全。
+
+JSONL 实际路径：仓库内 `runs/cbv_audit/<uuid>/events.jsonl`；已有 `/runs/` ignore 生效。事件先在内存序列化为独立 JSON 字符串；回合 `CarlaEnv.clean_up` 和 CLI finally 批量 flush/close。事件缓冲默认100000条，可通过 `--cbv_audit_max_buffer` 调整。高频路径不写盘、不额外读取 Actor 状态，不为获取帧号增加 snapshot/tick。
+
+| 字段 | 类型 | 定义 / 来源 / 产生时机 | null 语义 |
+|---|---|---|---|
+| schema_version | string | 固定 phase1-cbv/1，每条事件 | 不允许 |
+| run_id | string | 开启时 uuid4，OS熵，不消费策略RNG | 正常记录不允许 |
+| episode_id | string | 环境bind/reset时生成，槽位+uuid | bind前/全局事件未知 |
+| scenario_id / route_id / data_id | integer/string/null | 已有 env.config 属性，bind时拷贝 | 配置未绑定/属性缺失；不根据data_id猜测 |
+| frame_id / sim_time | integer/number/null | manager已有 timestamp.frame/elapsed_seconds，仅before_tick可靠 | reset与after_tick不可从已有上下文可靠获取，明确置null，避免沿用旧帧 |
+| event_seq | integer | run内从0连续递增，emit成功入缓冲时分配 | 不允许 |
+| ego_id / slot_id | integer/integer或string/null | 已有ego.id/env_id与绑定的上下文 | 全局事件或归属未知；销毁若多重归属不强配单槽位 |
+| env_step / phase | integer/string/null | bind时已有time_step；reset/before_tick/after_tick边界 | reset尚未置步数或上下文未绑定 |
+| selection_id | string/null | 每次真实CBVs_selection入口递增，episode内关联 | 非选择边界、没有选择入口 |
+| candidate_call_id | string/null | 每次真实候选函数raw池事件建立 | 尚未进入候选函数或非候选事件 |
+| event_type | string | 见下方事件清单 | 不允许 |
+| candidate_id | integer/null | 已有候选ID、注册ID或清理ID | 汇总或非逐车事件 |
+| candidate_distance | number/null | 原距离计算的三维中心距离；distance阶段与selection_scan记录 | 原路径未计算/该阶段不重复记录；按call+candidate关联已有距离 |
+| candidate_stage | string/null | 原计算分支的阶段标签 | 非候选/选择/接管事件 |
+| stage_result | passed/excluded | 真实距离/道路/交互/阻挡分支 | 非这些候选事件时键不产生；后续未执行阶段不发事件 |
+| exclusion_reason | string/null | 第一个真实排除分支；空池final_selection使用empty_candidate_pool | 没有排除或尚未检查 |
+| is_controlled | boolean/null | candidate/registration时DataProvider当前Ego的CBVs membership | 没有该观察点；与self.CBVs分别记录，不能混同 |
+| is_initialized | boolean/null | 本run有spawn证据，且观察到背景激活完成；仅旁路状态 | 未知背景来源/其他Ego/未绑定；不通过额外状态读取补齐 |
+| is_activated | boolean/null | 只有actual_activation事件为true | 非新增成功事件不推断 |
+| owner_ego_ids / controlled_ego_ids / controlled_slot_ids | array | 注册池已有归属与已绑定slot映射，candidate/registration时拷贝 | 无归属为空数组；未知slot数组元素可null；其他事件不产生这些扩展键 |
+| controlled_other_slot / duplicate_registration | boolean | 已有注册池；registration_before/after分别记录 | 不适用的事件不产生扩展键 |
+| candidate_order / candidate_count_at_stage | array[integer]/integer | raw与最终control_state池的有序IDs/长度 | 非pool事件不产生；空池=[]/0 |
+| selected_vehicle_id | integer/null | 原选择器返回后或空池时记录 | 未执行/返回None，用event_type及selection_invoked区别 |
+| self_controlled_ids | array[integer] | gate/final_selection/actual_activation/cleanup的self.CBVs已有keys | 其他事件不产生 |
+| activation_attempted | boolean/null | 真正进入新增分支前为true；已控跳过为false | 未观察到尝试或非接管事件 |
+| activation_succeeded | boolean/null | 原autopilot命令、传感器与注册均返回后为true | 未尝试/异常中断/未观察到完成；不伪造false，不代表TM控制权 |
+| autopilot_command | boolean/null | 原set_autopilot成功返回后记录其enabled参数 | 无命令或原调用抛异常 |
+| autopilot_state | commanded_on/commanded_off/unknown | 仅命令证据，不用observed状态冒充 | 未知用unknown，不表示CARLA真实状态 |
+| lifecycle_event | string/null | 真实执行的生命周期操作标签 | 非生命周期事件 |
+| terminated / truncated | object | exit_flags事件中CBV ID→布尔值的原info快照；JSON对象键为字符串 | 其他事件不产生；未完成计算不猜测 |
+| still_in_self | boolean | 进入terminated/truncated分支时，原pop前membership | 非退出分支不产生 |
+| destroy_requested | boolean/null | 原apply_batch前为true，返回事件仍为true | 没有该操作观察点 |
+| destroy_result | array[object]/null | 原apply_batch返回的响应actor_id/error标量；没有响应时null | 原返回None或未返回；不据此推断Actor已经销毁 |
+| execution_completed | boolean/null | CLI runner.run正常返回为true，异常为false，run_end记录 | 直接程序化close未提供运行结局；audit完整不等于实验成功 |
+
+所有事件都有emit中定义的公共键（含用户要求字段），扩展键按事件产生。is_controlled来源当前是DataProvider；gate/final_selection的self_controlled_ids才是self.CBVs证据。两者可能暂时不一致，不在日志中修正。Schema不声称当前包含目标带预测或Oracle反事实。
+
+事件类型：run_start、selection_gate、candidate_pool、candidate、selection_scan、final_selection、activation_attempt、actual_activation、activation_skipped_existing、lifecycle、exit_flags、cleanup_complete、episode_cleanup_boundary、run_end。第一条包含CLI可得code_sha/tree_sha/工作区状态、seed/mode/配置名称；完整模型/资源哈希需S3预检补齐，不能用当前日志冒充完整实验manifest。
+
+candidate_stage：raw_candidates→base_exclusions→distance_filtered→road_filtered→interaction_filtered→stuck_filtered→control_state_checked；后续final_selection与actual_activation另记。control_state_checked仅标注，未排除已控、未初始化或跨槽位车辆。路口/交互规则保留原continue；被排除后不再计算后续规则。pool只有真实raw与最终池摘要，中间各层通过/排除记录可按call_id恢复有序漏斗，不以一个candidate_count替代。
+
+### 完整性与故障语义
+
+异常保护仅包围审计方法，不包围或替换原始算法异常。JSON序列化、路径、写盘、缓冲溢出或观察快照失败：首次输出CBV_AUDIT_FAILED，实例healthy=False、first_error/error_count/dropped_events可查询；停止有效记录，不自动重跑或修改车辆控制。run_end+status.json均需通过校验。若磁盘连status都写不出，内存状态和stderr仍可检测；缺失status绝不视作完整运行。
+
+validate_log检查seq/run/schema、头尾、最终status闭合与持久化计数、pool长度和逐层first-failure有序漏斗。status完整只证明审计数据完整，实验成功另看execution_completed。缺footer、部分写入、漏斗不符或审计失败均不报有效零事件。flush无fsync、不承诺断电持久性，进程被杀可能留下无footer文件，应判无效。
+
+离线汇总：`python -B tools/cbv_audit/summarize.py <events.jsonl>`，只读文件并打印摘要。不得单独复制JSONL而遗漏配套status.json。多槽位共享run与seq，通过slot/ego/episode区分；缺少可靠slot映射时保留null。
+
+## 以下为 S1 历史草案及验收记录
 
 日期：2026-12-08；schema_version：`phase1-cbv/0.1-draft`。
 本文件定义未来 S2 数据，不包含日志实现，不表示已经产生服务器实验数据。

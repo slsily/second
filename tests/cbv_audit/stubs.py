@@ -178,6 +178,7 @@ def baseline_modules():
 
     loaded = {}
     files = {
+        "audit": "frea/util/cbv_audit.py",
         "provider": "frea/scenario/scenario_manager/carla_data_provider.py",
         "misc": "frea/gym_carla/envs/misc.py",
         "utils": "frea/gym_carla/envs/utils.py",

@@ -10,6 +10,7 @@
 
 from frea.scenario.scenario_manager.carla_data_provider import CarlaDataProvider
 from frea.scenario.scenario_manager.timer import GameTime
+from frea.util.cbv_audit import get_audit
 
 
 class ScenarioManager(object):
@@ -70,10 +71,13 @@ class ScenarioManager(object):
         self.ego_collision = True if ego_collision else False
         self.ego_truncated = True if ego_truncated else False
 
-    def get_update(self, timestamp, scenario_action):
+    def get_update(self, timestamp, scenario_action, audit_env_step=None):
         if self._timestamp_last_run < timestamp.elapsed_seconds and self.running:
             self._timestamp_last_run = timestamp.elapsed_seconds
             GameTime.on_carla_tick(timestamp)
+            audit = get_audit()
+            if audit:
+                audit.before_update(self, timestamp, env_step=audit_env_step)
             # update the scenario instance receiving the scenario action
             self.scenario_instance.update_behavior(scenario_action)
             self.route_scenario.activate_background_actors() if len(self.route_scenario.unactivated_actors) > 0 else None

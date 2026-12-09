@@ -9,6 +9,7 @@
 
 import carla
 import math
+from frea.util.cbv_audit import get_audit
 
 import torch
 from rdp import rdp
@@ -321,10 +322,14 @@ def find_closest_vehicle(ego_vehicle, radius=20, CBV_candidates=None):
     min_dis = radius
     CBV = None
     ego_location = CarlaDataProvider.get_location(ego_vehicle)
+    audit = get_audit()
 
     for vehicle in CBV_candidates:
         vehicle_location = CarlaDataProvider.get_location(vehicle)
         distance = ego_location.distance(vehicle_location)
+        if audit:
+            audit.emit('selection_scan', ego_vehicle.id, candidate_id=vehicle.id,
+                       candidate_distance=distance, previous_min_distance=min_dis)
         if distance < min_dis:
             CBV = vehicle  # update CBV
             min_dis = distance  # update min dis
@@ -524,9 +529,18 @@ def get_CBV_candidates(ego_vehicle, goal_waypoint, search_radius, ego_length):
     # get all the vehicles on the world to use the actor pool in CarlaDataProvider
     all_actors = CarlaDataProvider.get_actors()
     candidates = {key: value for key, value in all_actors.items()}
+    audit = get_audit()
+    if audit:
+        audit.pool(CarlaDataProvider, ego_vehicle.id, candidates, 'raw_candidates')
     # 1. remove the ego vehicle and the already reached goal CBV
     candidates.pop(ego_vehicle.id, None)
+    if audit:
+        audit.candidate(CarlaDataProvider, ego_vehicle.id, ego_vehicle.id,
+                        'base_exclusions', exclusion_reason='self_ego')
     for CBV_reach_goal_id in CarlaDataProvider.get_CBVs_reach_goal_by_ego(ego_vehicle).keys():
+        if audit and CBV_reach_goal_id in candidates:
+            audit.candidate(CarlaDataProvider, ego_vehicle.id, CBV_reach_goal_id,
+                            'base_exclusions', exclusion_reason='reached_goal')
         candidates.pop(CBV_reach_goal_id, None)
 
     key_to_remove = []
@@ -535,28 +549,56 @@ def get_CBV_candidates(ego_vehicle, goal_waypoint, search_radius, ego_length):
         vehicle_waypoint = CarlaDataProvider.get_map().get_waypoint(location=vehicle_location, project_to_road=True)
 
         # 2. remove the too far away vehicle
-        if ego_location.distance(vehicle_location) > search_radius:
+        distance = ego_location.distance(vehicle_location)
+        if distance > search_radius:
+            if audit:
+                audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                                'distance_filtered', candidate_distance=distance,
+                                exclusion_reason='distance_gt_radius', stage_result='excluded')
             key_to_remove.append(vehicle_id)
             continue
+        if audit:
+            audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                            'distance_filtered', candidate_distance=distance, stage_result='passed')
 
         # 3. if the ego waypoint and the goal waypoint are all not in the junction, remove the vehicle on the opposite lane
         if (not goal_waypoint.is_junction) or (not ego_waypoint.is_junction):
             if vehicle_waypoint.lane_id * goal_waypoint_lane_id < 0:
+                if audit:
+                    audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                                    'road_filtered', exclusion_reason='opposite_lane_sign', stage_result='excluded')
                 key_to_remove.append(vehicle_id)
                 continue
+        if audit:
+            audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                            'road_filtered', stage_result='passed')
 
         # 4. remove the back vehicle with no interaction
         if not check_interaction(ego_vehicle, vehicle, ego_length, delta_forward_angle=90, ego_fov=180):
+            if audit:
+                audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                                'interaction_filtered', exclusion_reason='no_interaction', stage_result='excluded')
             # hard condition to check CBV candidates
             key_to_remove.append(vehicle_id)
             continue
+        if audit:
+            audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                            'interaction_filtered', stage_result='passed')
 
         if check_CBV_BV_stuck(vehicle, ego_vehicle, max_distance=12, angle=15):
+            if audit:
+                audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                                'stuck_filtered', exclusion_reason='blocked_by_old_cbv', stage_result='excluded')
             key_to_remove.append(vehicle_id)
             continue
+        if audit:
+            audit.candidate(CarlaDataProvider, ego_vehicle.id, vehicle_id,
+                            'stuck_filtered', stage_result='passed')
 
     for key in key_to_remove:
         del candidates[key]
+    if audit:
+        audit.pool(CarlaDataProvider, ego_vehicle.id, candidates, 'control_state_checked')
 
     return list(candidates.values())
 

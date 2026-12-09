@@ -15,6 +15,7 @@ from six import iteritems
 import numpy as np
 import time
 import carla
+from frea.util.cbv_audit import get_audit
 
 
 class CarlaDataProvider(object): 
@@ -440,22 +441,36 @@ class CarlaDataProvider(object):
 
     @staticmethod
     def add_CBV(ego, actor):
+        audit = get_audit()
+        if audit:
+            audit.registration(CarlaDataProvider, ego.id, actor.id, before=True)
         CarlaDataProvider.scenario_actors[ego.id]['BVs'].pop(actor.id, None)
         CarlaDataProvider.scenario_actors[ego.id]['CBVs'][actor.id] = actor
+        if audit:
+            audit.registration(CarlaDataProvider, ego.id, actor.id)
 
     @staticmethod
     def CBV_reach_goal(ego, actor):
         CarlaDataProvider.scenario_actors[ego.id]['CBVs'].pop(actor.id, None)
         CarlaDataProvider.scenario_actors[ego.id]['CBVs_reach_goal'][actor.id] = actor
+        audit = get_audit()
+        if audit:
+            audit.emit('lifecycle', ego.id, candidate_id=actor.id, lifecycle_event='reached_goal')
 
     @staticmethod
     def CBV_back_to_BV(ego, actor):
         CarlaDataProvider.scenario_actors[ego.id]['CBVs'].pop(actor.id, None)
         CarlaDataProvider.scenario_actors[ego.id]['BVs'][actor.id] = actor
+        audit = get_audit()
+        if audit:
+            audit.emit('lifecycle', ego.id, candidate_id=actor.id, lifecycle_event='released_bv')
 
     @staticmethod
     def CBV_terminate(ego, actor):
         CarlaDataProvider.scenario_actors[ego.id]['CBVs'].pop(actor.id, None)
+        audit = get_audit()
+        if audit:
+            audit.emit('lifecycle', ego.id, candidate_id=actor.id, lifecycle_event='control_deregistered')
 
     @staticmethod
     def get_ego_vehicles():
@@ -815,9 +830,16 @@ class CarlaDataProvider(object):
         # use carla.command.DestroyActor instead of actor.destroy()
         DestroyActor = carla.command.DestroyActor
         if actor_id in CarlaDataProvider._carla_actor_pool:
-            CarlaDataProvider._client.apply_batch([DestroyActor(CarlaDataProvider._carla_actor_pool[actor_id])])
+            audit = get_audit()
+            if audit:
+                audit_request_id = audit.destroy_requested(actor_id)
+            destroy_result = CarlaDataProvider._client.apply_batch([DestroyActor(CarlaDataProvider._carla_actor_pool[actor_id])])
+            if audit:
+                audit.destroy_returned(actor_id, destroy_result, request_id=audit_request_id)
             CarlaDataProvider._carla_actor_pool[actor_id] = None
             CarlaDataProvider._carla_actor_pool.pop(actor_id)
+            if audit:
+                audit.actor_retired(actor_id)
         else:
             print("Trying to remove a non-existing actor id {}".format(actor_id))
 
@@ -870,16 +892,26 @@ class CarlaDataProvider(object):
         """
         DestroyActor = carla.command.DestroyActor       # pylint: disable=invalid-name
         batch = []
+        audit = get_audit()
+        audit_actor_ids = [] if audit else None
 
         for actor_id in CarlaDataProvider._carla_actor_pool.copy():
             actor = CarlaDataProvider._carla_actor_pool[actor_id]
             if actor is not None and actor.is_alive:
                 batch.append(DestroyActor(actor))
+                if audit:
+                    audit_actor_ids.append(actor_id)
 
         if CarlaDataProvider._client:
+            if audit:
+                audit_request_id = audit.batch_destroy_requested(audit_actor_ids, 'clean_up_after_episode')
             try:
-                CarlaDataProvider._client.apply_batch_sync(batch)
+                audit_result = CarlaDataProvider._client.apply_batch_sync(batch)
+                if audit:
+                    audit.batch_destroy_returned(audit_request_id, audit_result)
             except RuntimeError as e:
+                if audit:
+                    audit.batch_destroy_exception(audit_request_id, e)
                 if "time-out" in str(e):
                     pass
                 else:
@@ -903,6 +935,8 @@ class CarlaDataProvider(object):
         CarlaDataProvider._spawn_index = 0
         CarlaDataProvider._random_seed += 1  # change the random seed used for spawning initial actors
         CarlaDataProvider._rng = random.RandomState(CarlaDataProvider._random_seed)
+        if audit:
+            audit.episode_end('clean_up_after_episode')
 
     @staticmethod
     def clean_up():
@@ -911,16 +945,26 @@ class CarlaDataProvider(object):
         """
         DestroyActor = carla.command.DestroyActor       # pylint: disable=invalid-name
         batch = []
+        audit = get_audit()
+        audit_actor_ids = [] if audit else None
 
         for actor_id in CarlaDataProvider._carla_actor_pool.copy():
             actor = CarlaDataProvider._carla_actor_pool[actor_id]
             if actor is not None and actor.is_alive:
                 batch.append(DestroyActor(actor))
+                if audit:
+                    audit_actor_ids.append(actor_id)
 
         if CarlaDataProvider._client:
+            if audit:
+                audit_request_id = audit.batch_destroy_requested(audit_actor_ids, 'clean_up')
             try:
-                CarlaDataProvider._client.apply_batch_sync(batch)
+                audit_result = CarlaDataProvider._client.apply_batch_sync(batch)
+                if audit:
+                    audit.batch_destroy_returned(audit_request_id, audit_result)
             except RuntimeError as e:
+                if audit:
+                    audit.batch_destroy_exception(audit_request_id, e)
                 if "time-out" in str(e):
                     pass
                 else:
@@ -943,3 +987,5 @@ class CarlaDataProvider(object):
         CarlaDataProvider._spawn_points = None
         CarlaDataProvider._spawn_index = 0
         CarlaDataProvider._rng = random.RandomState(CarlaDataProvider._random_seed)
+        if audit:
+            audit.episode_end('clean_up')

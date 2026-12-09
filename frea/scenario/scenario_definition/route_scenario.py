@@ -10,6 +10,7 @@
 import time
 import numpy as np
 import carla
+from frea.util.cbv_audit import get_audit
 
 from frea.gym_carla.envs.utils import get_locations_nearby_spawn_points, calculate_abs_velocity, get_relative_info, get_relative_route_info, \
     get_relative_waypoint_info
@@ -163,6 +164,9 @@ class RouteScenario():
         self.logger.log(f'>> successfully spawning {len(new_actors)} Autopilot vehicles', color='green')
         self.unactivated_actors.extend(new_actors)
         CarlaDataProvider.set_scenario_actors(self.ego_vehicle, new_actors)
+        audit = get_audit()
+        if audit:
+            audit.spawned(self.ego_vehicle.id, new_actors)
 
     def activate_background_actors(self, activate_threshold=50):
         ego_location = CarlaDataProvider.get_location(self.ego_vehicle)
@@ -171,6 +175,9 @@ class RouteScenario():
             if CarlaDataProvider.get_location(actor).distance(ego_location) < activate_threshold:
                 actor.set_autopilot(True, CarlaDataProvider.get_traffic_manager_port())
                 self.unactivated_actors.remove(actor)
+                audit = get_audit()
+                if audit:
+                    audit.background_activated(self.ego_vehicle.id, actor.id)
 
     def get_running_status(self, running_record):
         running_status = {

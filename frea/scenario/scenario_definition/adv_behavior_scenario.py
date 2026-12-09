@@ -9,6 +9,7 @@
 """
 
 import carla
+from frea.util.cbv_audit import get_audit
 
 import numpy as np
 from frea.scenario.tools.scenario_operation import ScenarioOperation
@@ -90,6 +91,10 @@ class AdvBehaviorSingle(BasicScenario):
                 scenario_action = scenario_actions[CBV_id]
                 act = self.convert_actions(scenario_action)
                 CBV.apply_control(act)  # apply the control of the CBV on the next tick
+                audit = get_audit()
+                if audit:
+                    audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                               lifecycle_event='apply_control')
 
         if self.signalized_junction:  # if the signal controls the junction, the traffic need to be updated
             self.update_traffic_light()

@@ -10,6 +10,7 @@
 import copy
 import time
 import weakref
+from frea.util.cbv_audit import get_audit
 
 import numpy as np
 import pygame
@@ -195,6 +196,9 @@ class CarlaEnv(gym.Env):
         self.CBVs_collision[CBV.id] = None
 
     def CBVs_selection(self):
+        audit = get_audit()
+        if audit:
+            audit.begin_selection(self)
         # when training the ego agent, don't need to calculate the CBV
         if self.scenario_agent_learnable and len(self.CBVs) < 2 and self.time_step % 2 == 0:
             # select the candidates of CBVs
@@ -215,17 +219,42 @@ class CarlaEnv(gym.Env):
                     CBV = most_relevant_vehicle
                 else:
                     raise ValueError(f'Unknown CBV selecting method {self.CBVs_select_method}')
+                if audit:
+                    audit.emit('final_selection', self.ego_vehicle.id,
+                               selected_vehicle_id=CBV.id if CBV else None,
+                               candidate_stage='final_selection', selection_method=self.CBVs_select_method,
+                               self_controlled_ids=list(self.CBVs))
 
                 if CBV:
                     # if CBV not in the CBVs list, put the new one in
                     if CBV.id not in self.CBVs:
+                        if audit:
+                            audit.emit('activation_attempt', self.ego_vehicle.id, candidate_id=CBV.id,
+                                       selected_vehicle_id=CBV.id, activation_attempted=True)
                         self.CBVs[CBV.id] = CBV
                         CBV.set_autopilot(enabled=False, tm_port=CarlaDataProvider.get_traffic_manager_port())  # prepared to be controlled
+                        if audit:
+                            audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV.id,
+                                       lifecycle_event='autopilot_command', autopilot_command=False,
+                                       autopilot_state='commanded_off', command_source='CarlaEnv.CBVs_selection')
                         self.register_CBV_sensor(CBV)
                         CarlaDataProvider.add_CBV(self.ego_vehicle, CBV)
+                        if audit:
+                            audit.emit('actual_activation', self.ego_vehicle.id, candidate_id=CBV.id,
+                                       candidate_stage='actual_activation', selected_vehicle_id=CBV.id,
+                                       activation_attempted=True, activation_succeeded=True, is_activated=True,
+                                       self_controlled_ids=list(self.CBVs))
+                    elif audit:
+                        audit.emit('activation_skipped_existing', self.ego_vehicle.id,
+                                   candidate_id=CBV.id, selected_vehicle_id=CBV.id,
+                                   activation_attempted=False, retry_after_membership=False)
 
                     # update the nearby vehicles around the CBV
                     self.CBVs_nearby_vehicles[CBV.id] = get_nearby_vehicles(CBV, self.search_radius)
+            elif audit:
+                audit.emit('final_selection', self.ego_vehicle.id, selected_vehicle_id=None,
+                           candidate_stage='final_selection', selection_invoked=False,
+                           exclusion_reason='empty_candidate_pool')
         self.scenario_manager.update_CBV_nearby_vehicles(self.CBVs_nearby_vehicles)
 
     def reset(self, config, env_id):
@@ -235,6 +264,11 @@ class CarlaEnv(gym.Env):
         self._create_sensors()
         # create RouteScenario, scenario manager, ego_vehicle etc.
         self._create_scenario(config, env_id)
+        audit = get_audit()
+        if audit:
+            audit.bind(self, reset=True)
+            audit.boundary(self.ego_vehicle.id, 'reset')
+            audit.emit('lifecycle', self.ego_vehicle.id, lifecycle_event='reset_initialized')
 
         # generate the initial background vehicles
         self._run_scenario()
@@ -323,7 +357,11 @@ class CarlaEnv(gym.Env):
                 timestamp = snapshot.timestamp
 
                 # update the CBV action
-                self.scenario_manager.get_update(timestamp, scenario_action)
+                if get_audit():
+                    self.scenario_manager.get_update(timestamp, scenario_action,
+                                                     audit_env_step=getattr(self, 'time_step', None))
+                else:
+                    self.scenario_manager.get_update(timestamp, scenario_action)
 
                 # if CBV has changed, update the ego CBV distance
                 update_goal_CBV_dis(self.ego_vehicle, self.goal_waypoint)
@@ -351,6 +389,9 @@ class CarlaEnv(gym.Env):
             raise Exception()
 
     def step_after_tick(self):
+        audit = get_audit()
+        if audit:
+            audit.environment_boundary(self, 'after_tick')
         if self.birdeye_render:
             # Append actors' polygon lists
             vehicle_poly_dict = self._get_actor_polygons('vehicle.*')
@@ -692,7 +733,14 @@ class CarlaEnv(gym.Env):
         sensor = self.CBVs_collision_sensor.pop(CBV_id, None)
         if sensor is not None and sensor.is_alive:
             sensor.stop()
+            audit = get_audit()
+            if audit:
+                audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                           lifecycle_event='sensor_stopped')
             sensor.destroy()
+            if audit:
+                audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                           lifecycle_event='sensor_destroyed')
             self.CBVs_collision.pop(CBV_id)
 
     def _remove_ego(self):
@@ -701,16 +749,26 @@ class CarlaEnv(gym.Env):
         self.ego_vehicle = None
 
     def _remove_and_clean_CBV(self, info):
+        audit = get_audit()
+        if audit:
+            audit.exit_flags(self, info)
         # remove the truncated CBV from the CBV list and set them free to normal bvs
         CBVs_truncated = info['CBVs_truncated']
         for CBV_id, truncated in CBVs_truncated.items():
             if truncated:
+                if audit:
+                    audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                               lifecycle_event='truncated', still_in_self=CBV_id in self.CBVs)
                 CBV = self.CBVs.pop(CBV_id, None)
                 if CBV is not None:
                     # remove the CBV collision sensor
                     self._remove_CBV_sensor(CBV_id)
                     # remove the truncated CBV from existing CBV lists
                     CBV.set_autopilot(enabled=True, tm_port=CarlaDataProvider.get_traffic_manager_port())  # set the original CBV to normal bvs
+                    if audit:
+                        audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                                   lifecycle_event='autopilot_command', autopilot_command=True,
+                                   autopilot_state='commanded_on', command_source='CarlaEnv.truncated')
                     self.CBVs_nearby_vehicles.pop(CBV_id)
                     CarlaDataProvider.CBV_back_to_BV(self.ego_vehicle, CBV)
 
@@ -718,6 +776,9 @@ class CarlaEnv(gym.Env):
         CBVs_terminated = info['CBVs_terminated']
         for CBV_id, terminated in CBVs_terminated.items():
             if terminated:
+                if audit:
+                    audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                               lifecycle_event='terminated', still_in_self=CBV_id in self.CBVs)
                 CBV = self.CBVs.pop(CBV_id, None)
                 if CBV is not None:
                     # remove sensor
@@ -725,12 +786,19 @@ class CarlaEnv(gym.Env):
                     if CBV_id in CarlaDataProvider.get_CBVs_reach_goal_by_ego(self.ego_vehicle).keys():
                         # set the goal reaching CBV free
                         CBV.set_autopilot(enabled=True, tm_port=CarlaDataProvider.get_traffic_manager_port())
+                        if audit:
+                            audit.emit('lifecycle', self.ego_vehicle.id, candidate_id=CBV_id,
+                                       lifecycle_event='autopilot_command', autopilot_command=True,
+                                       autopilot_state='commanded_on', command_source='CarlaEnv.reached_goal')
                     else:
                         CarlaDataProvider.CBV_terminate(self.ego_vehicle, CBV)
                         # clean the CBV from the environment
                         if CarlaDataProvider.actor_id_exists(CBV_id):
                             CarlaDataProvider.remove_actor_by_id(CBV_id)
                     self.CBVs_nearby_vehicles.pop(CBV_id)
+
+        if audit:
+            audit.cleanup_complete(self)
 
     def _reset_variables(self):
         self.CBVs = {}
@@ -744,6 +812,8 @@ class CarlaEnv(gym.Env):
         self.CBVs_collision = {}
 
     def clean_up(self):
+        audit = get_audit()
+        audit_ego_id = audit.cleanup_identity(self) if audit else None
         # remove temp variables
         self._reset_variables()
 
@@ -755,3 +825,6 @@ class CarlaEnv(gym.Env):
 
         # remove the ego vehicle after removing all the sensors
         self._remove_ego()
+        if audit:
+            audit.emit('episode_cleanup_boundary', audit_ego_id, slot_id=self.env_id)
+            audit.flush()
