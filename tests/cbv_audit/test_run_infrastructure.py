@@ -219,6 +219,45 @@ class RunInfrastructureTests(unittest.TestCase):
         self.assertFalse((self.root / 'missing_plan.json').exists())
 
 
+class InitializationTimeoutTests(unittest.TestCase):
+    def exercise(self, error=None):
+        calls = []
+        class Client:
+            timeout = 15.0
+            def set_timeout(self, value):
+                self.timeout = value
+                calls.append(('timeout', value))
+        class Baseline:
+            def _init_world(inner, town):
+                calls.append(('baseline_init', town, inner.client.timeout))
+                if error is not None:
+                    raise error
+                return 'original-world-result'
+        class Runner(once.InitializationTimeoutMixin, Baseline):
+            client = Client()
+        runner = Runner()
+        try:
+            result = runner._init_world('Town02')
+        finally:
+            self.assertEqual(runner.client.timeout, 15.0)
+            self.assertEqual(calls, [('timeout', 120.0), ('baseline_init', 'Town02', 120.0),
+                                     ('timeout', 15.0)])
+        return result
+
+    def test_delegates_same_town_and_preserves_return(self):
+        self.assertEqual(self.exercise(), 'original-world-result')
+
+    def test_restores_deadline_and_preserves_rpc_error(self):
+        error = RuntimeError('simulator initialization failed')
+        with self.assertRaises(RuntimeError) as caught:
+            self.exercise(error)
+        self.assertIs(caught.exception, error)
+
+    def test_restores_deadline_on_interruption(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self.exercise(KeyboardInterrupt())
+
+
 class BoundedEntryTests(unittest.TestCase):
     def setUp(self):
         self.plan = dict(town='Town02', scenario_id=9, route_id=12, data_id=80, max_steps=2)

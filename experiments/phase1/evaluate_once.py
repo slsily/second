@@ -16,6 +16,16 @@ from experiments.phase1.run_contract import (ROOT, check_identity, digest, insid
     json_read, message, rss_bytes)
 
 
+class InitializationTimeoutMixin:
+    """Dedicated smoke entry only; preserve the baseline deadline after setup."""
+    def _init_world(self, town):
+        self.client.set_timeout(120.0)
+        try:
+            return super()._init_world(town)
+        finally:
+            self.client.set_timeout(15.0)
+
+
 def selection(plan):
     return {key: plan[key] for key in ('town', 'scenario_id', 'route_id', 'data_id')}
 
@@ -105,6 +115,7 @@ def execute(manifest, directory):
         import numpy
         runtime.update(python=sys.version, torch=torch.__version__, numpy=numpy.__version__,
                        provider_seed_initial=provider._random_seed,
+                       map_initialization_rpc_timeout_seconds=120.0, normal_rpc_timeout_seconds=15.0,
                        traffic_manager_seed_controlled=False, frame_skip=1, fixed_delta_seconds=0.1)
         args = dict(ROOT_DIR=str(ROOT), output_dir=str(directory / 'evaluation'),
                     CBV_selection='rule-based', auto_ego=False, viz_route=False, mode='eval',
@@ -148,7 +159,7 @@ def execute(manifest, directory):
             loaded_models[str(path)] = expected
             return baseline_load(source, *positional, **keywords)
 
-        class OnceRunner(runner_module.CarlaRunner):
+        class OnceRunner(InitializationTimeoutMixin, runner_module.CarlaRunner):
             def eval(self, loader):
                 return bounded_eval(self, loader, super().eval, plan, state, phase)
 
