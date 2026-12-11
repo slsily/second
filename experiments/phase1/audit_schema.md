@@ -1,5 +1,13 @@
 # Phase 1 审计数据契约（S2 实现与 S1 历史草案）
 
+## M1 扩展（2026-12-11）
+
+公共schema_version仍兼容phase1-cbv/1，新增selection_decision事件。字段：selection_mode:string（baseline/nearest_uncontrolled）；original_nearest_id:int/null（无结果null）；original_nearest_is_controlled:bool；uncontrolled_alternative_count:int/null（返回列表中不属于当前Ego.CBVs且距离严格<25的数量，距离观察缺失为null）；m1_triggered:bool（已控时尝试回退，不等于接管）；m1_replaced:bool（找到替代）；no_qualified_alternative:bool/null；selected_vehicle_id:int/null。接管成功仍以实际注册路径的actual_activation为准。
+
+每次候选调用复用distance_filtered的原距离观察；开始新候选池和Episode释放时回收缓存，不增加Provider/Actor读取。full日志保留逐事件原始ID与控制状态；summary_only训练模式不构造JSONL、不保存高频事件，仅有界Counter与当前回合状态，在原安全边界flush aggregate.json。聚合含metadata、按mode分组的决策/触发/替代成功/无替代计数与实际接管事件数。缺距离信息计入unknown_alternative_counts，不伪造0。
+
+aggregate.json/status.json不能冒充完整JSONL或Phase A成功实验。训练入口另存progress.json/status.json，包括实际环境步数、奖励条目数、完整轨迹样本、实际入缓冲量、训练batch和Actor/Critic真实step次数；定义与文件路径见experiments/m1/README.md。不得把理论更新次数或候选返回量当作实际新增控制/实际样本。
+
 ## Phase A 外层实验契约（2026-12-09）
 
 审计JSONL本身沿用phase1-cbv/1；Logger可接收Supervisor传入的run_id，原默认关闭/自动UUID接口兼容。实验契约phase-a/1与Logger分开，文件结构及验收见 [Phase A报告](../../reports/phase_a_infrastructure_validation.md)。

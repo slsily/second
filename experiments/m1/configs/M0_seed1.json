@@ -1,0 +1,7 @@
+{
+  "group": "M0_seed1", "selection_mode": "baseline", "seed": 1,
+  "town": "Town02", "num_scenario": 1, "episodes": 2000,
+  "output": "runs/m1/M0_seed1", "pair_reference": null,
+  "hjr_checkpoint": "frea/feasibility/model_ckpt/min_dis_threshold_0.1_seed0/Scenario9_Town02/model.HJR.2000000.torch",
+  "hjr_sha256": "d9877d53dc5ace1a36692d929c976a63276b1dd58073dfd949628ba0ac76de62"
+}

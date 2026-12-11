@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import uuid
+from collections import Counter
 
 SCHEMA_VERSION = 'phase1-cbv/1'
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -36,7 +37,10 @@ def guarded(method):
 
 
 class CBVAudit:
-    def __init__(self, output_root=None, max_buffer=100000, metadata=None, run_id=None):
+    def __init__(self, output_root=None, max_buffer=100000, metadata=None, run_id=None, summary_only=False):
+        self.summary_only = summary_only
+        self.counts = Counter() if summary_only else None
+        self.metadata = metadata or {}
         self.run_id = None
         self.path = None
         self.buffer = []
@@ -46,6 +50,7 @@ class CBVAudit:
         self.closed = self.started = False
         self.contexts, self.selections = {}, {}
         self.candidate_calls = {}
+        self.candidate_distances = {}
         self.candidate_call_seq = 0
         self.actor_owners = {}
         self.background, self.initialized = set(), set()
@@ -162,6 +167,18 @@ class CBVAudit:
         if not self.healthy:
             self.dropped_events += 1
             return
+        if self.summary_only:
+            self.counts['event:' + event_type] += 1
+            if event_type == 'selection_decision':
+                prefix = fields['selection_mode'] + ':'
+                self.counts[prefix + 'decisions'] += 1
+                for key in ('original_nearest_is_controlled', 'm1_triggered', 'm1_replaced', 'no_qualified_alternative'):
+                    if fields[key] is not None:
+                        self.counts[prefix + key] += int(fields[key])
+                count = fields['uncontrolled_alternative_count']
+                self.counts[prefix + ('qualified_alternative_appearances' if count is not None else 'unknown_alternative_counts')] += count if count is not None else 1
+            self.event_seq += 1
+            return
         if len(self.buffer) >= self.max_buffer:
             self.dropped_events += 1
             raise BufferError('audit buffer full; run is invalid')
@@ -194,6 +211,7 @@ class CBVAudit:
             self.background = {key for key in self.background if key[0] != ego_id}
             self.initialized = {key for key in self.initialized if key[0] != ego_id}
         self.contexts[ego_id] = dict(
+            selection_mode=getattr(env, 'cbv_selection_mode', 'baseline'),
             episode_id=episode, slot_id=getattr(env, 'env_id', None),
             scenario_id=getattr(config, 'scenario_id', None),
             route_id=getattr(config, 'route_id', None), data_id=getattr(config, 'data_id', None),
@@ -240,11 +258,19 @@ class CBVAudit:
 
     @guarded
     def candidate(self, provider, ego_id, actor_id, stage, **fields):
+        if stage == 'distance_filtered':
+            self.candidate_distances.setdefault(ego_id, {})[actor_id] = fields['candidate_distance']
+        if self.summary_only:
+            return
         self.emit('candidate', ego_id, candidate_id=actor_id, candidate_stage=stage,
                   **dict(self._membership(provider, ego_id, actor_id), **fields))
 
     @guarded
     def pool(self, provider, ego_id, ids, stage):
+        if stage == 'raw_candidates':
+            self.candidate_distances[ego_id] = {}
+        if self.summary_only:
+            return
         ids = list(ids)
         if stage == 'raw_candidates':
             self.candidate_calls[ego_id] = self.candidate_calls.get(ego_id, 0) + 1
@@ -255,6 +281,13 @@ class CBVAudit:
                   candidate_order=ids, candidate_count_at_stage=len(ids))
         for actor_id in ids:
             self.candidate(provider, ego_id, actor_id, stage)
+
+    @guarded
+    def count_alternatives(self, ego_id, ids, controlled, radius):
+        distances = self.candidate_distances.get(ego_id, {})
+        if any(actor_id not in distances for actor_id in ids):
+            return None
+        return sum(actor_id not in controlled and distances[actor_id] < radius for actor_id in ids)
 
     @guarded
     def registration(self, provider, ego_id, actor_id, before=False):
@@ -345,7 +378,8 @@ class CBVAudit:
         self.initialized = {key for key in self.initialized if key[1] != actor_id}
 
     def _release_episode_state(self):
-        for mapping in (self.contexts, self.selections, self.candidate_calls, self.actor_owners):
+        for mapping in (self.contexts, self.selections, self.candidate_calls, self.actor_owners,
+                        self.candidate_distances):
             mapping.clear()
         self.background.clear()
         self.initialized.clear()
@@ -387,6 +421,19 @@ class CBVAudit:
 
     @guarded
     def flush(self):
+        if self.summary_only:
+            if self.path is None:
+                return
+            directory = self.path.parent.resolve()
+            directory.relative_to(REPO_ROOT / 'runs')
+            directory.relative_to(REPO_ROOT)
+            directory.mkdir(parents=True, exist_ok=True)
+            temporary = directory / 'aggregate.pending'
+            temporary.write_text(json.dumps(dict(run_id=self.run_id, summary_only=True,
+                                                 healthy=self.healthy, metadata=self.metadata,
+                                                 counts=dict(self.counts))), encoding='utf-8')
+            os.replace(str(temporary), str(directory / 'aggregate.json'))
+            return
         if not self.healthy or not self.buffer:
             return
         self._write(''.join(self.buffer))

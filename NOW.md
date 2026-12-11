@@ -1,5 +1,21 @@
 # 当前状态
 
+## M1 本地实现（2026-12-11）
+
+基线95e0ae3，新分支research/cbv-selection-v1，原3份未提交实验文档保留并合并。M0默认不变；M1仅对当前Ego已控最近车回退一次未控子列表，复用原严格<25m最近选择器，无替代保留维护，未修其他生命周期问题。训练/评价透传cbv_selection_mode，CBVAudit提供无高频JSONL的聚合训练模式，重用距离观察、不额外读状态。
+
+4份配置和复用原循环的experiments/m1/run.py准备完毕：Town02、单Ego、2000Episode、原超参、固定seed0 HJR；独立空模型目录拒绝resume，同seed初始Actor/Critic哈希强制与M0配对。统计实际步数、CBV轨迹/入缓冲样本和真实优化器step。统一eval seed独立于训练seed。真实M1/CUDA初始化配对及四组训练未运行，不能声称算法收益。见experiments/m1/README.md与reports/m1_development.md；本轮仅本地提交，不推送/同步/训练。
+
+本地最终验证：原95+新23项，正序/逆序各118/118，零跳过；Python3.7语法、JSON与diff检查通过。Git新Commit包含本轮代码/配置/测试及合并文档，完整SHA由Git日志/最终交付记录。
+
+## GPU5 OFF/ON 工程链路已通过（2026-12-10）
+
+受限入口初始化RPC120秒/之后恢复15秒的修复已按批准提交、推送并同步，完整SHA95e0ae3e32bf2eb540b827756aa4a8bce2292825，tree f9e29d4a906a7123c9bfed63533ec78a7b1679ff；95项正/逆序均通过。成功OFF run42101bfae1f142a9997ec39bcf996e1b完成1回合129步并获execution_complete；成功ON run1515d8a4400840c8a02bb0a32ab00f1a在全新CARLA服务完成1回合124步并获run_complete，正式汇总/哈希验收通过。两次final_score0.95、collision_rate0；并非严格A/A，步数不同、TM seed未控制。
+
+同一服务连续执行时的ON run751dc63b34da4ab19053409124749b17仍在120秒切图等待失败，服务退出Signal11；该运行无成功标记且排除统计。独立服务的重试ON健康、closed、error/drop=0，1548条审计事件。63次候选获取的返回池为0辆44次、1辆16次、2辆3次；后3次每次只有1辆未受控且<25m、已初始化车辆，最近车已受控导致跳过新增控制，自然运行复现遮挡路径。未出现至少2辆未受控候选的A/B事件，不证明边界测试机会收益。
+
+36份结果/日志/成功标记已回传runs/receipts/rpc120-95e0ae3并逐文件SHA256校验，原数据留服务器。本轮自建CARLA服务均已按已知归属清理；成功ON服务在评价验收后SIGTERM未及时退出，最终清理为SIGKILL，与评价成功状态区分记录。服务器保持源码干净；本地新增的后验结果仅更新文档，未再次提交/推送。详见reports/2026-12-10_gpu5_smoke.md最新结果。
+
 ## 已批准初始化RPC修复（2026-12-10）
 
 用户明确批准evaluate_once的地图初始化RPC120秒、结束恢复原15秒，补测试后提交推送同步并继续GPU5实验。实现仅包装受限入口的原_init_world；不修改通用CarlaRunner或YAML，正常/异常/中断路径均恢复15秒。Signal11根因仍未解决，本次修改只提高初始化等待预算；后续结果以新Commit运行日志为准。

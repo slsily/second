@@ -86,6 +86,7 @@ class CarlaEnv(gym.Env):
 
         # for CBV
         self.CBVs_select_method = env_params['CBV_selection']
+        self.cbv_selection_mode = env_params.get('cbv_selection_mode', 'baseline')
         self.goal_point_radius = env_params['goal_point_radius']
 
         # scenario manager
@@ -196,6 +197,11 @@ class CarlaEnv(gym.Env):
         self.CBVs_collision[CBV.id] = None
 
     def CBVs_selection(self):
+        selection_mode = getattr(self, 'cbv_selection_mode', 'baseline')
+        if selection_mode not in ('baseline', 'nearest_uncontrolled'):
+            raise ValueError('Unknown CBV selection mode: ' + str(selection_mode))
+        if selection_mode == 'nearest_uncontrolled' and self.CBVs_select_method != 'rule-based':
+            raise ValueError('nearest_uncontrolled requires rule-based CBV_selection')
         audit = get_audit()
         if audit:
             audit.begin_selection(self)
@@ -219,7 +225,29 @@ class CarlaEnv(gym.Env):
                     CBV = most_relevant_vehicle
                 else:
                     raise ValueError(f'Unknown CBV selecting method {self.CBVs_select_method}')
+                original_CBV = CBV
+                original_controlled = CBV is not None and CBV.id in self.CBVs
+                fallback_triggered = selection_mode == 'nearest_uncontrolled' and original_controlled
+                if fallback_triggered:
+                    alternatives = [vehicle for vehicle in CBV_candidates if vehicle.id not in self.CBVs]
+                    replacement = find_closest_vehicle(self.ego_vehicle, self.search_radius, alternatives)
+                    if replacement is not None:
+                        CBV = replacement
                 if audit:
+                    # Reuse distances observed during the original candidate filter.
+                    alternatives_count = audit.count_alternatives(
+                        self.ego_vehicle.id, [vehicle.id for vehicle in CBV_candidates],
+                        self.CBVs, self.search_radius)
+                    audit.emit('selection_decision', self.ego_vehicle.id,
+                               selection_mode=selection_mode,
+                               original_nearest_id=original_CBV.id if original_CBV else None,
+                               original_nearest_is_controlled=original_controlled,
+                               uncontrolled_alternative_count=alternatives_count,
+                               m1_triggered=fallback_triggered,
+                               m1_replaced=fallback_triggered and CBV is not original_CBV,
+                               no_qualified_alternative=(original_controlled and alternatives_count == 0)
+                               if alternatives_count is not None else None,
+                               selected_vehicle_id=CBV.id if CBV else None)
                     audit.emit('final_selection', self.ego_vehicle.id,
                                selected_vehicle_id=CBV.id if CBV else None,
                                candidate_stage='final_selection', selection_method=self.CBVs_select_method,
